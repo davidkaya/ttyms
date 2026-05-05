@@ -8,6 +8,7 @@ mod ui;
 
 use anyhow::Result;
 use crossterm::{
+    cursor::Show,
     event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
@@ -23,6 +24,10 @@ fn log_event(event: &str) {
 
 fn log_failure(operation: &str) {
     logging::try_log_failure(operation);
+}
+
+fn is_quit_key(code: KeyCode) -> bool {
+    matches!(code, KeyCode::Char('q'))
 }
 
 /// Simple base64 encoder for OSC 52 clipboard (no external dep needed)
@@ -175,7 +180,7 @@ async fn main() -> Result<()> {
     std::panic::set_hook(Box::new(move |panic| {
         let _ = logging::log_failure("app.panic");
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen, DisableMouseCapture);
+        let _ = execute!(io::stdout(), Show, LeaveAlternateScreen, DisableMouseCapture);
         original_hook(panic);
     }));
 
@@ -187,8 +192,9 @@ async fn main() -> Result<()> {
 
     let result = run_app(&mut terminal, config, http_client, token).await;
 
+    terminal.show_cursor()?;
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen, DisableMouseCapture)?;
+    execute!(terminal.backend_mut(), Show, LeaveAlternateScreen, DisableMouseCapture)?;
 
     if let Err(ref e) = result {
         log_failure("app.run");
@@ -484,7 +490,9 @@ async fn run_app(
                         continue;
                     }
                     DialogMode::CommandPalette => {
-                        handle_command_palette_keys(&mut app, &graph, &bg_tx, key.code).await;
+                        if handle_command_palette_keys(&mut app, &graph, &bg_tx, key.code).await {
+                            break;
+                        }
                         continue;
                     }
                     DialogMode::FilePicker => {
@@ -553,9 +561,15 @@ async fn run_app(
                 }
 
                 match app.view_mode {
-                    ViewMode::Chats => handle_chats_keys(&mut app, &graph, &bg_tx, key.code).await,
+                    ViewMode::Chats => {
+                        if handle_chats_keys(&mut app, &graph, &bg_tx, key.code).await {
+                            break;
+                        }
+                    }
                     ViewMode::Teams => {
-                        handle_teams_keys(&mut app, &graph, &bg_tx, key.code).await;
+                        if handle_teams_keys(&mut app, &graph, &bg_tx, key.code).await {
+                            break;
+                        }
                     }
                 }
                 }
@@ -711,10 +725,10 @@ async fn handle_chats_keys(
     graph: &client::GraphClient,
     bg_tx: &tokio::sync::mpsc::UnboundedSender<BgResult>,
     code: KeyCode,
-) {
+) -> bool {
     match app.active_panel {
         Panel::ChatList => match code {
-            KeyCode::Char('q') => std::process::exit(0),
+            code if is_quit_key(code) => return true,
             KeyCode::Char('n') => app.enter_new_chat_mode(),
             KeyCode::Tab => app.next_panel(),
             KeyCode::BackTab => app.prev_panel(),
@@ -741,7 +755,7 @@ async fn handle_chats_keys(
             _ => {}
         },
         Panel::Messages => match code {
-            KeyCode::Char('q') => std::process::exit(0),
+            code if is_quit_key(code) => return true,
             KeyCode::Char('n') => app.enter_new_chat_mode(),
             KeyCode::Char('f') => app.open_file_picker(),
             KeyCode::Tab => app.next_panel(),
@@ -833,6 +847,8 @@ async fn handle_chats_keys(
             _ => {}
         },
     }
+
+    false
 }
 
 // ---- Teams view key handling ----
@@ -842,10 +858,10 @@ async fn handle_teams_keys(
     graph: &client::GraphClient,
     bg_tx: &tokio::sync::mpsc::UnboundedSender<BgResult>,
     code: KeyCode,
-) {
+) -> bool {
     match app.teams_panel {
         TeamsPanel::TeamList => match code {
-            KeyCode::Char('q') => std::process::exit(0),
+            code if is_quit_key(code) => return true,
             KeyCode::Tab => app.next_teams_panel(),
             KeyCode::BackTab => app.prev_teams_panel(),
             KeyCode::Up | KeyCode::Char('k') => {
@@ -870,7 +886,7 @@ async fn handle_teams_keys(
             _ => {}
         },
         TeamsPanel::ChannelList => match code {
-            KeyCode::Char('q') => std::process::exit(0),
+            code if is_quit_key(code) => return true,
             KeyCode::Tab => app.next_teams_panel(),
             KeyCode::BackTab => app.prev_teams_panel(),
             KeyCode::Up | KeyCode::Char('k') => {
@@ -891,7 +907,7 @@ async fn handle_teams_keys(
             _ => {}
         },
         TeamsPanel::ChannelMessages => match code {
-            KeyCode::Char('q') => std::process::exit(0),
+            code if is_quit_key(code) => return true,
             KeyCode::Tab => app.next_teams_panel(),
             KeyCode::BackTab => app.prev_teams_panel(),
             KeyCode::Up | KeyCode::Char('k') => {
@@ -985,6 +1001,8 @@ async fn handle_teams_keys(
             _ => {}
         },
     }
+
+    false
 }
 
 // ---- Mouse handling ----
@@ -1175,6 +1193,7 @@ async fn handle_new_chat_keys(
             Err(_) => app.suggestions.clear(),
         }
     }
+
 }
 
 async fn handle_reaction_picker_keys(
@@ -1490,7 +1509,7 @@ async fn handle_command_palette_keys(
     graph: &client::GraphClient,
     bg_tx: &tokio::sync::mpsc::UnboundedSender<BgResult>,
     code: KeyCode,
-) {
+) -> bool {
     match code {
         KeyCode::Esc => {
             app.close_dialog();
@@ -1514,7 +1533,7 @@ async fn handle_command_palette_keys(
                             app::PaletteAction::Search => app.open_search(),
                             app::PaletteAction::SetStatus => app.open_presence_picker(),
                             app::PaletteAction::Settings => app.open_settings(),
-                            app::PaletteAction::Quit => std::process::exit(0),
+                            app::PaletteAction::Quit => return true,
                         },
                     }
                 }
@@ -1555,6 +1574,24 @@ async fn handle_command_palette_keys(
             }
         }
         _ => {}
+    }
+
+    false
+}
+
+#[cfg(test)]
+mod quit_key_tests {
+    use super::*;
+
+    #[test]
+    fn quit_key_matches_lowercase_q() {
+        assert!(is_quit_key(KeyCode::Char('q')));
+    }
+
+    #[test]
+    fn quit_key_does_not_match_other_keys() {
+        assert!(!is_quit_key(KeyCode::Char('Q')));
+        assert!(!is_quit_key(KeyCode::Esc));
     }
 }
 

@@ -571,7 +571,9 @@ fn draw_messages(
     let max_scroll = total_lines.saturating_sub(visible_height);
     let scroll = max_scroll.saturating_sub(scroll_offset.min(max_scroll));
 
-    let paragraph = Paragraph::new(Text::from(lines)).scroll((scroll as u16, 0));
+    let paragraph = Paragraph::new(Text::from(lines))
+        .wrap(Wrap { trim: false })
+        .scroll((scroll as u16, 0));
     frame.render_widget(paragraph, inner);
 }
 
