@@ -88,6 +88,7 @@ On first run, you'll be prompted to sign in using the device code flow.
 ### Configuration (optional)
 
 A config file is created on first run at:
+
 - **Windows**: `%APPDATA%\ttyms\config.toml`
 - **macOS**: `~/Library/Application Support/ttyms/config.toml`
 - **Linux**: `~/.config/ttyms/config.toml`
@@ -97,6 +98,10 @@ You can override the default client ID with your own Azure AD app registration:
 ```toml
 client_id = "your-application-client-id-here"
 tenant_id = "common"
+
+# Disabled by default. Enable only if no OS credential manager is available
+# and you accept plaintext token storage protected by filesystem permissions.
+allow_plaintext_token_fallback = false
 ```
 
 <details>
@@ -133,11 +138,13 @@ tenant_id = "common"
 ### Authentication Options
 
 **Device Code Flow (default)** — displays a code, you sign in via browser:
+
 ```sh
 cargo run
 ```
 
 **PKCE Browser Flow** — browser opens automatically, redirects to localhost:
+
 ```sh
 cargo run -- --pkce
 ```
@@ -154,7 +161,7 @@ cargo run -- --pkce
 ### Keyboard Shortcuts (Chats)
 
 | Key | Action |
-|---|---|
+| --- | --- |
 | `Tab` / `Shift+Tab` | Switch between panels (Chats → Messages → Input) |
 | `↑`/`↓` or `j`/`k` | Navigate chats / scroll messages / select messages |
 | `Enter` | Send message / jump to input / open selected attachment preview |
@@ -177,7 +184,7 @@ cargo run -- --pkce
 ### Keyboard Shortcuts (Teams)
 
 | Key | Action |
-|---|---|
+| --- | --- |
 | `Tab` / `Shift+Tab` | Switch panels (Teams → Channels → Messages → Input) |
 | `↑`/`↓` or `j`/`k` | Navigate teams / channels / scroll messages |
 | `Enter` | Expand team / select channel / send message / open selected attachment preview |
@@ -193,7 +200,7 @@ cargo run -- --pkce
 ### Mouse Support
 
 | Action | Effect |
-|---|---|
+| --- | --- |
 | Left click on panel | Focus that panel |
 | Left click on chat/team/channel | Select the clicked item |
 | Scroll wheel | Scroll messages or navigate lists |
@@ -201,7 +208,7 @@ cargo run -- --pkce
 ### Global Shortcuts
 
 | Key | Action |
-|---|---|
+| --- | --- |
 | `Ctrl+P` | Command palette — fuzzy-find chats, channels, actions |
 | `/` | Search messages |
 | `p` | Set your presence status |
@@ -211,6 +218,7 @@ cargo run -- --pkce
 ### Reaction Picker
 
 When a message is selected (`s` key), press `e` to open the reaction picker:
+
 - `←`/`→` to choose emoji: 👍 ❤️ 😂 😮 😢 😡
 - `Enter` to react
 - `Esc` to cancel
@@ -218,6 +226,7 @@ When a message is selected (`s` key), press `e` to open the reaction picker:
 ### Presence Picker
 
 Press `p` to set your status:
+
 - `↑`/`↓` to select: 🟢 Available, 🔴 Busy, ⛔ DND, 🟡 Away, ⚫ Offline
 - `Enter` to set
 - `Esc` to cancel
@@ -227,7 +236,7 @@ Press `p` to set your status:
 ```sh
 ttyms --help              # Show help
 ttyms --pkce              # Use PKCE browser flow instead of device code
-ttyms --logout            # Clear stored credentials securely
+ttyms --logout            # Remove locally cached credentials (does not revoke Microsoft sessions)
 ttyms --client-id <ID>    # Override client_id from config
 ```
 
@@ -242,13 +251,13 @@ ttyms writes troubleshooting logs to a per-user file and only logs predefined ev
 ## Security
 
 | Concern | Mitigation |
-|---|---|
-| Token storage | OS credential manager via [`keyring`](https://crates.io/crates/keyring) crate |
+| --- | --- |
+| Token storage | OS credential manager via [`keyring`](https://crates.io/crates/keyring); plaintext file fallback is disabled unless explicitly enabled |
 | Memory safety | Tokens zeroized on drop via [`zeroize`](https://crates.io/crates/zeroize) crate |
 | Auth flow | OAuth2 Device Code Flow (public client, no client secret stored) |
-| Transport | All API calls over HTTPS to Microsoft Graph |
-| Scopes | Minimal permissions per feature, all delegated (user context only) |
-| Logout | `--logout` securely removes credentials from OS store |
+| Transport | Bearer-authenticated requests are restricted to exact HTTPS Microsoft Graph URLs; previews are restricted to approved Microsoft/SharePoint HTTPS hosts with redirects disabled |
+| Scopes | Delegated permissions required by enabled messaging, presence, channel, and file-sharing features |
+| Logout | `--logout` removes local cached credentials and reports failures; it does not revoke Microsoft sessions or application grants |
 | Read receipts | Chats automatically marked as read when viewed |
 
 ## Building
