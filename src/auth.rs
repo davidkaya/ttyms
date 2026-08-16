@@ -3,7 +3,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::config::Config;
 
@@ -64,77 +64,188 @@ struct TokenError {
     error_description: Option<String>,
 }
 
-fn keyring_entry(name: &str) -> Option<keyring::Entry> {
-    keyring::Entry::new(KEYRING_SERVICE, name).ok()
+fn keyring_entry(name: &str) -> keyring::Result<keyring::Entry> {
+    keyring::Entry::new(KEYRING_SERVICE, name)
 }
 
 fn token_file_path() -> Result<std::path::PathBuf> {
     Ok(crate::config::config_dir()?.join(".tokens"))
 }
 
-fn store_token(token: &TokenResponse) -> Result<()> {
-    // Try keyring with split entries (each under Windows 2560 char limit)
+fn token_artifact_paths() -> Result<Vec<std::path::PathBuf>> {
+    let canonical = token_file_path()?;
+    let parent = canonical
+        .parent()
+        .context("Token file has no parent directory")?
+        .to_path_buf();
+    let mut paths = vec![canonical];
+    for entry in std::fs::read_dir(parent)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(".tokens.") && name.ends_with(".tmp") {
+            paths.push(entry.path());
+        }
+    }
+    Ok(paths)
+}
+
+fn remove_plaintext_token_artifacts() -> Result<usize> {
+    let mut removed = 0;
+    let mut failures = Vec::new();
+    for path in token_artifact_paths()? {
+        match std::fs::remove_file(&path) {
+            Ok(()) => removed += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => failures.push(format!("{}: {e}", path.display())),
+        }
+    }
+    if failures.is_empty() {
+        Ok(removed)
+    } else {
+        anyhow::bail!("Failed to remove token artifact(s): {}", failures.join("; "))
+    }
+}
+
+fn store_token(token: &TokenResponse, config: &Config) -> Result<()> {
+    // Try keyring with split entries (each under Windows 2560 char limit).
     if store_token_keyring(token) {
+        remove_plaintext_token_artifacts().context(
+            "Token was stored in the OS credential manager, but stale plaintext token files could not be removed",
+        )?;
         return Ok(());
     }
-    // Fall back to file in config dir (protected by OS user permissions)
+
+    if !config.allow_plaintext_token_fallback {
+        eprintln!(
+            "⚠ OS credential store unavailable — token will remain in memory only. \
+             Set allow_plaintext_token_fallback = true to opt in to plaintext persistence."
+        );
+        return Ok(());
+    }
+
     let path = token_file_path()?;
     eprintln!(
-        "⚠ OS credential store unavailable — tokens saved to {}",
+        "⚠ OS credential store unavailable — tokens are being stored as plaintext in {}",
         path.display()
     );
     store_token_file(token)
 }
 
 fn store_token_keyring(token: &TokenResponse) -> bool {
-    let Some(at_entry) = keyring_entry("at") else { return false };
-    let Some(rt_entry) = keyring_entry("rt") else { return false };
-    let Some(meta_entry) = keyring_entry("meta") else { return false };
+    let (Ok(at_entry), Ok(rt_entry), Ok(meta_entry)) = (
+        keyring_entry("at"),
+        keyring_entry("rt"),
+        keyring_entry("meta"),
+    ) else {
+        return false;
+    };
 
-    if at_entry.set_password(&token.access_token).is_err() {
+    // Invalidate the completion marker before changing either secret. Even if the process
+    // terminates mid-write, the loader cannot accept mixed generations without this marker.
+    match meta_entry.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => {}
+        Err(_) => return false,
+    }
+
+    let rollback = || {
+        let _ = at_entry.delete_credential();
+        let _ = rt_entry.delete_credential();
+    };
+
+    if at_entry.set_password(&token.access_token).is_err()
+        || rt_entry
+            .set_password(token.refresh_token.as_deref().unwrap_or(""))
+            .is_err()
+    {
+        rollback();
         return false;
     }
-    if rt_entry.set_password(token.refresh_token.as_deref().unwrap_or("")).is_err() {
+
+    // Write the versioned completion marker last. The loader rejects partial or legacy state.
+    let meta = format!("v1,{},{}", token.expires_in, token.obtained_at);
+    if meta_entry.set_password(&meta).is_err() {
+        rollback();
         return false;
     }
-    let meta = format!("{},{}", token.expires_in, token.obtained_at);
-    meta_entry.set_password(&meta).is_ok()
+    true
 }
 
 fn store_token_file(token: &TokenResponse) -> Result<()> {
-    let mut json = serde_json::to_string(token)?;
     let path = token_file_path()?;
-    std::fs::write(&path, &json)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    json.zeroize();
-    Ok(())
+    store_token_file_at(&path, token)
 }
 
-fn load_cached_token() -> Result<Option<TokenResponse>> {
-    // Try keyring first (split entries), silently fall through on any error
+fn store_token_file_at(path: &std::path::Path, token: &TokenResponse) -> Result<()> {
+    use std::io::Write;
+
+    let json = Zeroizing::new(serde_json::to_string(token)?);
+    let parent = path
+        .parent()
+        .context("Token file has no parent directory")?;
+    let temp_path = parent.join(format!(".tokens.{}.tmp", uuid::Uuid::new_v4()));
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+
+    let result = (|| -> Result<()> {
+        let mut file = options.open(&temp_path)?;
+        file.write_all(json.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+
+        #[cfg(windows)]
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+
+        std::fs::rename(&temp_path, path)?;
+        Ok(())
+    })();
+
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp_path);
+    }
+    result
+}
+
+fn load_cached_token(config: &Config) -> Result<Option<TokenResponse>> {
+    // Try keyring first (split entries), silently fall through on any error.
     if let Some(token) = load_token_keyring() {
         return Ok(Some(token));
     }
-    // Fall back to file
+    if config.allow_plaintext_token_fallback {
     load_token_file()
+    } else {
+        Ok(None)
+    }
 }
 
 fn load_token_keyring() -> Option<TokenResponse> {
-    let at_entry = keyring_entry("at")?;
+    let at_entry = keyring_entry("at").ok()?;
+    let rt_entry = keyring_entry("rt").ok()?;
+    let meta_entry = keyring_entry("meta").ok()?;
     let access_token = at_entry.get_password().ok().filter(|s| !s.is_empty())?;
-    let refresh_token = keyring_entry("rt")
-        .and_then(|e| e.get_password().ok())
-        .filter(|s| !s.is_empty());
-    let meta = keyring_entry("meta")
-        .and_then(|e| e.get_password().ok())
-        .unwrap_or_default();
+    let refresh_token = rt_entry.get_password().ok().filter(|s| !s.is_empty());
+    let meta = meta_entry.get_password().ok()?;
     let mut parts = meta.split(',');
-    let expires_in = parts.next().and_then(|s| s.parse().ok()).unwrap_or(3600);
-    let obtained_at = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    if parts.next() != Some("v1") {
+        return None;
+    }
+    let expires_in = parts.next()?.parse().ok()?;
+    let obtained_at = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
 
     Some(TokenResponse {
         access_token,
@@ -147,46 +258,88 @@ fn load_token_keyring() -> Option<TokenResponse> {
 
 fn load_token_file() -> Result<Option<TokenResponse>> {
     let path = token_file_path()?;
-    if !path.exists() {
-        return Ok(None);
+    load_token_file_at(&path)
+}
+
+fn load_token_file_at(path: &std::path::Path) -> Result<Option<TokenResponse>> {
+    use std::io::Read;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
     }
-    let mut json = std::fs::read_to_string(&path)?;
-    let result = serde_json::from_str(&json);
-    json.zeroize();
-    match result {
+
+    let mut file = match options.open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    anyhow::ensure!(file.metadata()?.is_file(), "Token path is not a regular file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+
+    let mut json = Zeroizing::new(String::new());
+    file.read_to_string(&mut json)?;
+    match serde_json::from_str(&json) {
         Ok(token) => Ok(Some(token)),
         Err(_) => Ok(None),
     }
 }
 
-pub fn clear_stored_tokens() -> Result<()> {
-    // Clear keyring entries
-    for key in ["at", "rt", "meta"] {
-        if let Some(entry) = keyring_entry(key) {
-            let _ = entry.delete_credential();
+#[derive(Debug, Default)]
+pub struct LogoutReport {
+    pub keyring_entries_removed: usize,
+    pub plaintext_file_removed: bool,
+}
+
+impl LogoutReport {
+    pub fn removed_anything(&self) -> bool {
+        self.keyring_entries_removed > 0 || self.plaintext_file_removed
+    }
+}
+
+pub fn clear_stored_tokens_report() -> Result<LogoutReport> {
+    let mut report = LogoutReport::default();
+    let mut failures = Vec::new();
+
+    for key in ["at", "rt", "meta", KEYRING_USER] {
+        match keyring_entry(key) {
+            Ok(entry) => match entry.delete_credential() {
+                Ok(()) => report.keyring_entries_removed += 1,
+                Err(keyring::Error::NoEntry) => {}
+                Err(e) => failures.push(format!("keyring entry {key:?}: {e}")),
+            },
+            Err(e) => failures.push(format!("keyring entry {key:?}: {e}")),
         }
     }
-    // Clear legacy single entry
-    if let Some(entry) = keyring_entry(KEYRING_USER) {
-        let _ = entry.delete_credential();
+
+    match remove_plaintext_token_artifacts() {
+        Ok(removed) => report.plaintext_file_removed = removed > 0,
+        Err(e) => failures.push(format!("plaintext token files: {e}")),
     }
-    // Clear file fallback
-    if let Ok(path) = token_file_path() {
-        if path.exists() {
-            // Overwrite before delete
-            let len = std::fs::metadata(&path).map(|m| m.len() as usize).unwrap_or(0);
-            let _ = std::fs::write(&path, vec![0u8; len]);
-            let _ = std::fs::remove_file(&path);
-        }
+
+    if !failures.is_empty() {
+        anyhow::bail!(
+            "Local logout incomplete after removing {} credential item(s): {}",
+            report.keyring_entries_removed + usize::from(report.plaintext_file_removed),
+            failures.join("; ")
+        );
     }
-    Ok(())
+
+    Ok(report)
 }
 
 pub async fn get_valid_token(
     client: &reqwest::Client,
     config: &Config,
 ) -> Result<Option<TokenResponse>> {
-    if let Some(token) = load_cached_token()? {
+    if let Some(token) = load_cached_token(config)? {
         if !token.is_expired() {
             return Ok(Some(token));
         }
@@ -210,10 +363,7 @@ pub async fn request_device_code(
     );
     client
         .post(&url)
-        .form(&[
-            ("client_id", config.client_id.as_str()),
-            ("scope", SCOPES),
-        ])
+        .form(&[("client_id", config.client_id.as_str()), ("scope", SCOPES)])
         .send()
         .await?
         .json::<DeviceCodeResponse>()
@@ -251,8 +401,10 @@ pub async fn poll_for_token(
         if status.is_success() {
             let result = serde_json::from_str::<TokenResponse>(&body);
             body.zeroize();
-            let token = result.context("Failed to parse token response")?.with_timestamp();
-            store_token(&token)?;
+            let token = result
+                .context("Failed to parse token response")?
+                .with_timestamp();
+            store_token(&token, config)?;
             return Ok(token);
         }
 
@@ -264,7 +416,9 @@ pub async fn poll_for_token(
                     tokio::time::sleep(std::time::Duration::from_secs(5)).await;
                     continue;
                 }
-                "expired_token" => anyhow::bail!("Device code expired. Please restart and try again."),
+                "expired_token" => {
+                    anyhow::bail!("Device code expired. Please restart and try again.")
+                }
                 _ => anyhow::bail!(
                     "Authentication error: {} - {}",
                     error.error,
@@ -303,7 +457,7 @@ async fn refresh_access_token(
     let result = serde_json::from_str::<TokenResponse>(&body);
     body.zeroize();
     let token = result.context("Failed to refresh token")?.with_timestamp();
-    store_token(&token)?;
+    store_token(&token, config)?;
     Ok(token)
 }
 
@@ -368,10 +522,8 @@ pub fn percent_encode(input: &str) -> String {
 async fn capture_auth_code(listener: tokio::net::TcpListener) -> Result<String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let (mut stream, _) = tokio::time::timeout(
-        std::time::Duration::from_secs(300),
-        listener.accept(),
-    )
+    let (mut stream, _) =
+        tokio::time::timeout(std::time::Duration::from_secs(300), listener.accept())
     .await
     .context("Authentication timed out after 5 minutes")??;
 
@@ -485,6 +637,86 @@ async fn exchange_code_for_token(
     let token = result
         .context("Failed to parse token response")?
         .with_timestamp();
-    store_token(&token)?;
+    store_token(&token, config)?;
     Ok(token)
+}
+
+#[cfg(all(test, unix))]
+mod storage_tests {
+    use super::{load_token_file_at, store_token_file_at, TokenResponse};
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    fn test_dir() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("ttyms-auth-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).expect("test directory should be created");
+        dir
+    }
+
+    fn token() -> TokenResponse {
+        TokenResponse {
+            access_token: "access-secret".to_string(),
+            refresh_token: Some("refresh-secret".to_string()),
+            expires_in: 3600,
+            token_type: "Bearer".to_string(),
+            obtained_at: 123,
+        }
+    }
+
+    #[test]
+    fn fallback_file_is_created_privately_and_round_trips() {
+        let dir = test_dir();
+        let path = dir.join(".tokens");
+        store_token_file_at(&path, &token()).expect("token should be stored");
+
+        let mode = std::fs::metadata(&path)
+            .expect("token metadata should be readable")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        let loaded = load_token_file_at(&path)
+            .expect("token should load")
+            .expect("token should exist");
+        assert_eq!(loaded.access_token, "access-secret");
+        assert_eq!(loaded.refresh_token.as_deref(), Some("refresh-secret"));
+
+        std::fs::remove_dir_all(dir).expect("test directory should be removed");
+    }
+
+    #[test]
+    fn fallback_storage_replaces_symlink_without_touching_target() {
+        let dir = test_dir();
+        let victim = dir.join("victim");
+        let path = dir.join(".tokens");
+        std::fs::write(&victim, "do not change").expect("victim should be created");
+        symlink(&victim, &path).expect("symlink should be created");
+
+        store_token_file_at(&path, &token()).expect("token should replace the symlink");
+        assert_eq!(
+            std::fs::read_to_string(&victim).expect("victim should remain readable"),
+            "do not change"
+        );
+        assert!(!std::fs::symlink_metadata(&path)
+            .expect("token path should exist")
+            .file_type()
+            .is_symlink());
+
+        std::fs::remove_dir_all(dir).expect("test directory should be removed");
+    }
+
+    #[test]
+    fn fallback_loader_rejects_symlinks() {
+        let dir = test_dir();
+        let victim = dir.join("victim");
+        let path = dir.join(".tokens");
+        std::fs::write(
+            &victim,
+            serde_json::to_string(&token()).expect("token should serialize"),
+        )
+        .expect("victim should be created");
+        symlink(&victim, &path).expect("symlink should be created");
+
+        assert!(load_token_file_at(&path).is_err());
+        std::fs::remove_dir_all(dir).expect("test directory should be removed");
+    }
 }

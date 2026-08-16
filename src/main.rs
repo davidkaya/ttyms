@@ -6,7 +6,7 @@ mod logging;
 mod models;
 mod ui;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use crossterm::{
     event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind},
     execute,
@@ -128,9 +128,21 @@ async fn main() -> Result<()> {
     }
 
     if args.iter().any(|a| a == "--logout") {
-        auth::clear_stored_tokens()?;
+        let report = match auth::clear_stored_tokens_report() {
+            Ok(report) => report,
+            Err(e) => {
+                eprintln!("Local credential removal failed: {e}");
+                println!("This does not revoke Microsoft-side tokens, application grants, or active sessions.");
+                return Err(e);
+            }
+        };
         log_event("auth.logout");
-        println!("Credentials cleared securely from OS credential store.");
+        if report.removed_anything() {
+            println!("Local cached credentials removed.");
+        } else {
+            println!("No local cached credentials were found.");
+        }
+        println!("This does not revoke Microsoft-side tokens, application grants, or active sessions.");
         return Ok(());
     }
 
@@ -155,7 +167,10 @@ async fn main() -> Result<()> {
         }
     }
 
-    let http_client = reqwest::Client::new();
+    let http_client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .context("Failed to build authentication HTTP client")?;
     let use_pkce = args.iter().any(|a| a == "--pkce");
     log_event(if use_pkce {
         "auth.flow.pkce"
@@ -215,7 +230,7 @@ async fn authenticate(
         println!("\n  Opening browser for sign-in (PKCE flow)...");
         let token = auth::authenticate_browser(client, config).await?;
         log_event("auth.pkce.success");
-        println!("  Authenticated! Tokens stored securely.\n");
+        println!("  Authenticated.\n");
         Ok(token)
     } else {
         log_event("auth.device_code.start");
@@ -228,7 +243,7 @@ async fn authenticate(
         println!("  Waiting for sign-in...");
         let token = auth::poll_for_token(client, config, &dc.device_code, dc.interval).await?;
         log_event("auth.device_code.success");
-        println!("  Authenticated! Tokens stored securely.\n");
+        println!("  Authenticated.\n");
         Ok(token)
     }
 }
@@ -242,10 +257,11 @@ async fn run_app(
     log_event("app.run.start");
     let mut app = app::App::new();
     app.refresh_interval = std::time::Duration::from_secs(config.refresh_interval_secs.max(5));
-    let mut graph = client::GraphClient::new(token.access_token.clone());
+    let mut graph = client::GraphClient::new(token.access_token.clone())?;
 
     // Background task channel for non-blocking data loading
     let (bg_tx, mut bg_rx) = tokio::sync::mpsc::unbounded_channel::<BgResult>();
+    let preview_slots = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
 
     // Show loading screen
     app.screen = AppScreen::Loading {
@@ -428,9 +444,21 @@ async fn run_app(
         }
 
         let chat_preview_urls = collect_image_preview_urls(&app.messages);
-        queue_image_preview_fetches(&graph, &mut app, &bg_tx, chat_preview_urls);
+        queue_image_preview_fetches(
+            &graph,
+            &mut app,
+            &bg_tx,
+            &preview_slots,
+            chat_preview_urls,
+        );
         let channel_preview_urls = collect_image_preview_urls(&app.channel_messages);
-        queue_image_preview_fetches(&graph, &mut app, &bg_tx, channel_preview_urls);
+        queue_image_preview_fetches(
+            &graph,
+            &mut app,
+            &bg_tx,
+            &preview_slots,
+            channel_preview_urls,
+        );
 
         terminal.draw(|f| ui::draw(f, &mut app))?;
 
@@ -603,9 +631,13 @@ fn queue_image_preview_fetches(
     graph: &client::GraphClient,
     app: &mut app::App,
     bg_tx: &tokio::sync::mpsc::UnboundedSender<BgResult>,
+    preview_slots: &std::sync::Arc<tokio::sync::Semaphore>,
     urls: Vec<String>,
 ) {
     for url in urls {
+        let Ok(permit) = preview_slots.clone().try_acquire_owned() else {
+            break;
+        };
         if !app.mark_image_preview_pending(&url) {
             continue;
         }
@@ -613,6 +645,7 @@ fn queue_image_preview_fetches(
         let bg_graph = graph.clone_for_background();
         let tx = bg_tx.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             log_event("image_preview.fetch.start");
             let lines = match bg_graph.download_binary_with_reason(&url).await {
                 Ok(bytes) => {
@@ -655,7 +688,16 @@ impl PreviewDecodeFailure {
 }
 
 fn decode_image_preview_lines(bytes: &[u8]) -> std::result::Result<Vec<String>, PreviewDecodeFailure> {
-    let decoded = match image::load_from_memory(bytes) {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| PreviewDecodeFailure::InvalidBytes)?;
+    reader.limits(limits);
+    let decoded = match reader.decode() {
         Ok(img) => img.thumbnail(28, 16).to_luma8(),
         Err(_) => return Err(PreviewDecodeFailure::InvalidBytes),
     };
@@ -735,7 +777,7 @@ async fn handle_chats_keys(
             KeyCode::Enter => app.active_panel = Panel::Input,
             KeyCode::Char('r') => refresh_all(graph, app).await,
             KeyCode::Char('g') => {
-                open_chat_manager(app, graph, &bg_tx).await;
+                open_chat_manager(app, graph, bg_tx).await;
             }
             KeyCode::Char('f') => app.open_file_picker(),
             _ => {}
@@ -2473,7 +2515,7 @@ fn spawn_presence_load(
         let others_fut = async {
             let mut all_presences = Vec::new();
             for chunk in user_ids.chunks(650) {
-                if let Ok(presences) = others_graph.get_presences(&chunk.to_vec()).await {
+                if let Ok(presences) = others_graph.get_presences(chunk).await {
                     all_presences.extend(presences);
                 }
             }
@@ -2736,7 +2778,7 @@ fn print_help() {
     println!("OPTIONS:");
     println!("  --pkce              Use PKCE browser flow instead of device code flow");
     println!("  --client-id <ID>    Override the Azure AD client ID");
-    println!("  --logout            Clear stored credentials securely");
+    println!("  --logout            Remove locally cached credentials");
     println!("  --help, -h          Show this help");
     println!();
     println!("AUTHENTICATION:");

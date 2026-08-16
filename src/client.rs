@@ -1,8 +1,50 @@
 use anyhow::{Context, Result};
+use reqwest::{Method, Url};
 use zeroize::Zeroize;
 
 use crate::logging;
 use crate::models::*;
+
+const GRAPH_HOST: &str = "graph.microsoft.com";
+const MAX_PREVIEW_BYTES: usize = 8 * 1024 * 1024;
+
+fn validated_graph_url(raw: &str) -> Result<Url> {
+    let url = Url::parse(raw).context("Invalid Graph URL")?;
+    anyhow::ensure!(
+        url.scheme() == "https"
+            && url.host_str() == Some(GRAPH_HOST)
+            && url.port_or_known_default() == Some(443)
+            && url.username().is_empty()
+            && url.password().is_none(),
+        "Refusing authenticated request to a non-Graph origin"
+    );
+    Ok(url)
+}
+
+fn validated_graph_link(link: Option<String>) -> Result<Option<String>> {
+    link.map(|link| {
+        validated_graph_url(&link)?;
+        Ok(link)
+    })
+    .transpose()
+}
+
+fn validated_preview_url(raw: &str) -> Option<Url> {
+    let url = Url::parse(raw).ok()?;
+    if url.scheme() != "https"
+        || url.port_or_known_default() != Some(443)
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+
+    let host = url.host_str()?;
+    let allowed = host == GRAPH_HOST
+        || host.ends_with(".sharepoint.com")
+        || host.ends_with(".sharepointonline.com");
+    allowed.then_some(url)
+}
 
 fn looks_like_image_bytes(bytes: &[u8]) -> bool {
     bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) // PNG
@@ -11,14 +53,6 @@ fn looks_like_image_bytes(bytes: &[u8]) -> bool {
         || bytes.starts_with(b"GIF89a")
         || bytes.starts_with(b"BM") // BMP
         || (bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP")
-}
-
-fn append_query_hint(url: &str, key: &str, value: &str) -> String {
-    if url.contains('?') {
-        format!("{url}&{key}={value}")
-    } else {
-        format!("{url}?{key}={value}")
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +66,8 @@ pub enum BinaryDownloadFailure {
     HttpOther,
     ReadBody,
     NonImageBody,
+    DisallowedUrl,
+    TooLarge,
 }
 
 impl BinaryDownloadFailure {
@@ -57,28 +93,63 @@ impl BinaryDownloadFailure {
             BinaryDownloadFailure::HttpOther => "image_preview.download.http_other",
             BinaryDownloadFailure::ReadBody => "image_preview.download.read_body",
             BinaryDownloadFailure::NonImageBody => "image_preview.download.non_image",
+            BinaryDownloadFailure::DisallowedUrl => "image_preview.download.disallowed_url",
+            BinaryDownloadFailure::TooLarge => "image_preview.download.too_large",
         }
     }
 }
 
 pub struct GraphClient {
     client: reqwest::Client,
+    preview_client: reqwest::Client,
     access_token: String,
 }
 
 impl GraphClient {
-    pub fn new(access_token: String) -> Self {
-        Self {
-            client: reqwest::Client::new(),
+    pub fn new(access_token: String) -> Result<Self> {
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .context("Failed to build Graph HTTP client")?;
+        let preview_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .context("Failed to build preview HTTP client")?;
+        Ok(Self {
+            client,
+            preview_client,
             access_token,
-        }
+        })
     }
 
     /// Create an independent copy for background tasks (token is cloned, zeroized on drop)
     pub fn clone_for_background(&self) -> Self {
         Self {
             client: self.client.clone(), // cheap: reqwest::Client is Arc internally
+            preview_client: self.preview_client.clone(),
             access_token: self.access_token.clone(),
+        }
+    }
+
+    fn graph_request(&self, method: Method, raw_url: &str) -> Result<reqwest::RequestBuilder> {
+        let url = validated_graph_url(raw_url)?;
+        Ok(self
+            .client
+            .request(method, url)
+            .bearer_auth(&self.access_token))
+    }
+
+    fn preview_request(&self, url: Url) -> reqwest::RequestBuilder {
+        let is_graph = url.host_str() == Some(GRAPH_HOST);
+        let request = self
+            .preview_client
+            .get(url)
+            .header("Accept", "image/*,*/*;q=0.8")
+            .header("Accept-Encoding", "identity");
+        if is_graph {
+            request.bearer_auth(&self.access_token)
+        } else {
+            request
         }
     }
 
@@ -88,13 +159,7 @@ impl GraphClient {
     }
 
     async fn get<T: serde::de::DeserializeOwned>(&self, url: &str) -> Result<T> {
-        let resp = match self
-            .client
-            .get(url)
-            .header("Authorization", format!("Bearer {}", self.access_token))
-            .send()
-            .await
-        {
+        let resp = match self.graph_request(Method::GET, url)?.send().await {
             Ok(resp) => resp,
             Err(e) => {
                 logging::try_log_failure("graph.get.transport");
@@ -127,11 +192,11 @@ impl GraphClient {
         &self,
         url: &str,
     ) -> std::result::Result<Vec<u8>, BinaryDownloadFailure> {
-        let mut candidate_urls = vec![url.to_string()];
-        for hinted in [
-            append_query_hint(url, "download", "1"),
-            append_query_hint(url, "raw", "1"),
-        ] {
+        let base = validated_preview_url(url).ok_or(BinaryDownloadFailure::DisallowedUrl)?;
+        let mut candidate_urls = vec![base.clone()];
+        for (key, value) in [("download", "1"), ("raw", "1")] {
+            let mut hinted = base.clone();
+            hinted.query_pairs_mut().append_pair(key, value);
             if !candidate_urls.contains(&hinted) {
                 candidate_urls.push(hinted);
             }
@@ -139,15 +204,8 @@ impl GraphClient {
 
         let mut last_failure = BinaryDownloadFailure::Transport;
         for candidate in candidate_urls {
-            let resp = self
-                .client
-                .get(&candidate)
-                .header("Authorization", format!("Bearer {}", self.access_token))
-                .header("Accept", "image/*,*/*;q=0.8")
-                .send()
-                .await;
-            let resp = match resp {
-                Ok(r) => r,
+            let mut resp = match self.preview_request(candidate).send().await {
+                Ok(resp) => resp,
                 Err(_) => {
                     last_failure = BinaryDownloadFailure::Transport;
                     continue;
@@ -155,17 +213,43 @@ impl GraphClient {
             };
             let status = resp.status();
             if !status.is_success() {
-                let _ = resp.text().await;
                 last_failure = BinaryDownloadFailure::from_http_status(status.as_u16());
                 continue;
             }
-            let bytes = match resp.bytes().await {
-                Ok(b) => b.to_vec(),
-                Err(_) => {
-                    last_failure = BinaryDownloadFailure::ReadBody;
+            if resp
+                .content_length()
+                .is_some_and(|length| length > MAX_PREVIEW_BYTES as u64)
+            {
+                last_failure = BinaryDownloadFailure::TooLarge;
                     continue;
                 }
+
+            let mut bytes = Vec::new();
+            let mut body_failure = None;
+            loop {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        let Some(new_len) = bytes.len().checked_add(chunk.len()) else {
+                            body_failure = Some(BinaryDownloadFailure::TooLarge);
+                            break;
             };
+                        if new_len > MAX_PREVIEW_BYTES {
+                            body_failure = Some(BinaryDownloadFailure::TooLarge);
+                            break;
+                        }
+                        bytes.extend_from_slice(&chunk);
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        body_failure = Some(BinaryDownloadFailure::ReadBody);
+                        break;
+                    }
+                }
+            }
+            if let Some(failure) = body_failure {
+                last_failure = failure;
+                continue;
+            }
             if looks_like_image_bytes(&bytes) {
                 return Ok(bytes);
             }
@@ -181,9 +265,7 @@ impl GraphClient {
         body: &serde_json::Value,
     ) -> Result<T> {
         let resp = match self
-            .client
-            .post(url)
-            .header("Authorization", format!("Bearer {}", self.access_token))
+            .graph_request(Method::POST, url)?
             .json(body)
             .send()
             .await
@@ -218,9 +300,7 @@ impl GraphClient {
 
     async fn post_no_content(&self, url: &str, body: &serde_json::Value) -> Result<()> {
         let resp = match self
-            .client
-            .post(url)
-            .header("Authorization", format!("Bearer {}", self.access_token))
+            .graph_request(Method::POST, url)?
             .json(body)
             .send()
             .await
@@ -247,9 +327,7 @@ impl GraphClient {
         body: &serde_json::Value,
     ) -> Result<T> {
         let resp = match self
-            .client
-            .patch(url)
-            .header("Authorization", format!("Bearer {}", self.access_token))
+            .graph_request(Method::PATCH, url)?
             .json(body)
             .send()
             .await
@@ -284,9 +362,7 @@ impl GraphClient {
 
     async fn post_no_response(&self, url: &str) -> Result<()> {
         let resp = match self
-            .client
-            .post(url)
-            .header("Authorization", format!("Bearer {}", self.access_token))
+            .graph_request(Method::POST, url)?
             .header("Content-Length", "0")
             .send()
             .await
@@ -309,9 +385,7 @@ impl GraphClient {
 
     async fn patch_no_content(&self, url: &str, body: &serde_json::Value) -> Result<()> {
         let resp = match self
-            .client
-            .patch(url)
-            .header("Authorization", format!("Bearer {}", self.access_token))
+            .graph_request(Method::PATCH, url)?
             .json(body)
             .send()
             .await
@@ -333,13 +407,7 @@ impl GraphClient {
     }
 
     async fn delete(&self, url: &str) -> Result<()> {
-        let resp = match self
-            .client
-            .delete(url)
-            .header("Authorization", format!("Bearer {}", self.access_token))
-            .send()
-            .await
-        {
+        let resp = match self.graph_request(Method::DELETE, url)?.send().await {
             Ok(resp) => resp,
             Err(e) => {
                 logging::try_log_failure("graph.delete.transport");
@@ -363,9 +431,7 @@ impl GraphClient {
         content_type: &str,
     ) -> Result<T> {
         let resp = match self
-            .client
-            .put(url)
-            .header("Authorization", format!("Bearer {}", self.access_token))
+            .graph_request(Method::PUT, url)?
             .header("Content-Type", content_type)
             .body(bytes)
             .send()
@@ -428,7 +494,7 @@ impl GraphClient {
         let resp: PagedResponse<Message> = self.get(&url).await?;
         let mut messages = resp.value;
         messages.reverse(); // Show oldest first
-        Ok((messages, resp.next_link))
+        Ok((messages, validated_graph_link(resp.next_link)?))
     }
 
     /// Fetch only new/changed messages since the last delta token.
@@ -438,23 +504,22 @@ impl GraphClient {
         chat_id: &str,
         delta_link: Option<&str>,
     ) -> Result<(Vec<Message>, Option<String>)> {
-        let url = match delta_link {
-            Some(link) => link.to_string(),
+        let mut current_url = match delta_link {
+            Some(link) => validated_graph_url(link)?.to_string(),
             None => format!(
                 "https://graph.microsoft.com/v1.0/me/chats/{}/messages/delta",
                 chat_id
             ),
         };
-        // Follow all pages to collect complete delta
+        // Follow all pages to collect complete delta.
         let mut all_messages = Vec::new();
-        let mut current_url = url;
         loop {
             let resp: DeltaResponse<Message> = self.get(&current_url).await?;
             all_messages.extend(resp.value);
-            if let Some(next) = resp.next_link {
+            if let Some(next) = validated_graph_link(resp.next_link)? {
                 current_url = next;
             } else {
-                return Ok((all_messages, resp.delta_link));
+                return Ok((all_messages, validated_graph_link(resp.delta_link)?));
             }
         }
     }
@@ -463,10 +528,11 @@ impl GraphClient {
         &self,
         next_link: &str,
     ) -> Result<(Vec<Message>, Option<String>)> {
+        validated_graph_url(next_link)?;
         let resp: PagedResponse<Message> = self.get(next_link).await?;
         let mut messages = resp.value;
         messages.reverse();
-        Ok((messages, resp.next_link))
+        Ok((messages, validated_graph_link(resp.next_link)?))
     }
 
     pub async fn send_message(&self, chat_id: &str, content: &str) -> Result<Message> {
@@ -719,7 +785,7 @@ impl GraphClient {
         let resp: PagedResponse<Message> = self.get(&url).await?;
         let mut messages = resp.value;
         messages.reverse();
-        Ok((messages, resp.next_link))
+        Ok((messages, validated_graph_link(resp.next_link)?))
     }
 
     pub async fn send_channel_message(
@@ -867,15 +933,12 @@ impl GraphClient {
         });
         // This endpoint sometimes returns 204 No Content
         let resp = self
-            .client
-            .post(&url)
-            .header("Authorization", format!("Bearer {}", self.access_token))
+            .graph_request(Method::POST, &url)?
             .json(&body)
             .send()
             .await
-            .map_err(|e| {
+            .inspect_err(|_| {
                 logging::try_log_failure("graph.mark_chat_read.transport");
-                e
             })?;
         let status = resp.status();
         if !status.is_success() && status.as_u16() != 204 {
@@ -896,8 +959,12 @@ impl Drop for GraphClient {
 
 #[cfg(test)]
 mod tests {
-    use super::{append_query_hint, looks_like_image_bytes, BinaryDownloadFailure};
+    use super::{
+        looks_like_image_bytes, validated_graph_link, validated_graph_url, validated_preview_url,
+        BinaryDownloadFailure, GraphClient,
+    };
     use crate::logging::is_safe_event_label;
+    use reqwest::Method;
 
     #[test]
     fn detects_png_signature() {
@@ -912,15 +979,85 @@ mod tests {
     }
 
     #[test]
-    fn appends_query_hint_correctly() {
-        assert_eq!(
-            append_query_hint("https://example.com/file.png", "download", "1"),
-            "https://example.com/file.png?download=1"
+    fn graph_urls_accept_only_the_exact_https_origin() {
+        assert!(validated_graph_url("https://graph.microsoft.com/v1.0/me").is_ok());
+        assert!(validated_graph_url("https://graph.microsoft.com:443/v1.0/me").is_ok());
+
+        for bad in [
+            "http://graph.microsoft.com/v1.0/me",
+            "https://graph.microsoft.com:444/v1.0/me",
+            "https://graph.microsoft.com.attacker.test/v1.0/me",
+            "https://graph.microsoft.com@attacker.test/v1.0/me",
+            "https://graph.microsoft.com./v1.0/me",
+            "https://tenant.sharepoint.com/v1.0/me",
+            "https://127.0.0.1/v1.0/me",
+        ] {
+            assert!(
+                validated_graph_url(bad).is_err(),
+                "unexpectedly allowed {bad}"
         );
-        assert_eq!(
-            append_query_hint("https://example.com/file.png?x=1", "download", "1"),
-            "https://example.com/file.png?x=1&download=1"
-        );
+        }
+    }
+
+    #[test]
+    fn preview_urls_are_limited_to_microsoft_https_origins() {
+        for good in [
+            "https://graph.microsoft.com/v1.0/content",
+            "https://tenant.sharepoint.com/sites/team/image.png",
+            "https://cdn.sharepointonline.com/image.png",
+        ] {
+            assert!(
+                validated_preview_url(good).is_some(),
+                "unexpectedly blocked {good}"
+            );
+        }
+
+        for bad in [
+            "http://tenant.sharepoint.com/image.png",
+            "https://tenant.sharepoint.com:444/image.png",
+            "https://example.com/image.png",
+            "https://evilsharepoint.com/image.png",
+            "https://tenant.sharepoint.com.attacker.test/image.png",
+            "https://127.0.0.1/image.png",
+            "https://localhost/image.png",
+        ] {
+            assert!(
+                validated_preview_url(bad).is_none(),
+                "unexpectedly allowed {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn continuation_links_must_stay_on_graph() {
+        assert!(validated_graph_link(Some(
+            "https://graph.microsoft.com/v1.0/me/chats?$skiptoken=x".to_string()
+        ))
+        .is_ok());
+        assert!(validated_graph_link(Some("https://attacker.test/collect".to_string())).is_err());
+    }
+
+    #[test]
+    fn preview_requests_do_not_receive_graph_authorization() {
+        let graph = GraphClient::new("secret-token".to_string()).expect("client should build");
+        let graph_request = graph
+            .graph_request(Method::GET, "https://graph.microsoft.com/v1.0/me")
+            .expect("Graph URL should be accepted")
+            .build()
+            .expect("request should build");
+        assert!(graph_request
+            .headers()
+            .contains_key(reqwest::header::AUTHORIZATION));
+
+        let preview_url = validated_preview_url("https://tenant.sharepoint.com/image.png")
+            .expect("SharePoint URL should be accepted");
+        let preview_request = graph
+            .preview_request(preview_url)
+            .build()
+            .expect("request should build");
+        assert!(!preview_request
+            .headers()
+            .contains_key(reqwest::header::AUTHORIZATION));
     }
 
     #[test]
@@ -935,6 +1072,8 @@ mod tests {
             BinaryDownloadFailure::HttpOther.as_label(),
             BinaryDownloadFailure::ReadBody.as_label(),
             BinaryDownloadFailure::NonImageBody.as_label(),
+            BinaryDownloadFailure::DisallowedUrl.as_label(),
+            BinaryDownloadFailure::TooLarge.as_label(),
         ];
         assert!(labels.into_iter().all(is_safe_event_label));
     }

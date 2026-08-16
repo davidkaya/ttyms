@@ -35,8 +35,21 @@ pub fn log_file_path() -> Result<PathBuf> {
     }
 
     let dir = standard_log_dir()?;
-    std::fs::create_dir_all(&dir)
-        .with_context(|| format!("Failed to create log directory: {}", dir.display()))?;
+    if let Ok(metadata) = std::fs::symlink_metadata(&dir) {
+        anyhow::ensure!(
+            !metadata.file_type().is_symlink(),
+            "Log directory must not be a symlink"
+        );
+        anyhow::ensure!(metadata.is_dir(), "Log path is not a directory");
+    } else {
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("Failed to create log directory: {}", dir.display()))?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    }
     let path = dir.join("ttyms.log");
     let _ = LOG_FILE_PATH.set(path.clone());
     Ok(path)
@@ -60,11 +73,24 @@ fn validate_event_label(label: &str) -> Result<()> {
 
 fn append_entry(level: &str, event: &str) -> Result<()> {
     let path = log_file_path()?;
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let mut file = options
         .open(&path)
         .with_context(|| format!("Failed to open log file: {}", path.display()))?;
+    anyhow::ensure!(file.metadata()?.is_file(), "Log path is not a regular file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
     use std::io::Write;
     writeln!(file, "{} [{}] {}", Utc::now().to_rfc3339(), level, event)
         .with_context(|| format!("Failed to write log file: {}", path.display()))?;
@@ -92,8 +118,8 @@ fn standard_log_dir() -> Result<PathBuf> {
             return Ok(state_dir.join("ttyms").join("logs"));
         }
 
-        return dirs::home_dir()
+        dirs::home_dir()
             .context("Could not determine home directory")
-            .map(|h| h.join(".local").join("state").join("ttyms").join("logs"));
+            .map(|h| h.join(".local").join("state").join("ttyms").join("logs"))
     }
 }
